@@ -1,4 +1,5 @@
-"""Feature methods. Every one of them runs on the CPU.
+"""Feature methods. Every one of them runs on the CPU, except `xfeat_hailo`,
+which is opt-in, has its own name and store, and is never a board-comparison row.
 
 That constraint is not a limitation to work around, it is the design. A
 pipeline with no CUDA in it is the same pipeline on the Pi 5, the AGX Xavier,
@@ -90,6 +91,10 @@ DISPLAY = {
                   "Learned detector AND learned matcher. Most accurate on paper "
                   "and unusable on a CPU board: 2-3.6 s per fix, and 9x SLOWER on "
                   "the frames it fails than on the ones it solves."),
+    "xfeat_hailo": ("XFeat + Nearest-Neighbour on the Hailo-10H",
+                    "Same matcher, network on the AI HAT+ 2 NPU. Pi 5: frame detect "
+                    "105 ms against 179 on the CPU inside the live pipeline. 8-bit, "
+                    "so it needs its own store; not a CPU board-comparison row."),
     "edgepoint2_t32": ("EdgePoint2 Tiny (32-D)",
                        "Smallest network, narrow descriptor. Collapses on the "
                        "hard scene -- 0.8% accept where the 64-D gets 5.2%."),
@@ -333,6 +338,173 @@ class XFeatMethod(Method):
         }
         if f.scores is not None:
             d["scores"] = torch.from_numpy(f.scores)
+        return d
+
+
+# --------------------------------------------------------------------------
+# XFeat with its network on a Hailo-10H NPU (Raspberry Pi AI HAT+ 2).
+#
+# The one exception to "every method runs on the CPU", and an opt-in one: it
+# is a separate method with its own name and its own store, so no other
+# method's numbers move. It answers a different question from the board
+# comparison -- what an NPU buys the same pipeline -- and must be reported as
+# its own row, never folded into a board's CPU curve.
+#
+# Only XFeat's convolutional core runs on the NPU. InstanceNorm, the
+# keypoint softmax, NMS, top-k, descriptor sampling and matching are XFeat's
+# own CPU code, untouched, because only `XFeat.net` is replaced.
+#
+# HEFs are compiled at fixed square sizes (384/640/832) and XFeat is NOT
+# scale invariant, so resizing an image to fit would change the frame/map
+# scale ratio the whole pipeline is built on. Instead an image that fits is
+# zero-padded into the smallest HEF, and a larger one (a 1024 px map tile) is
+# run as overlapping crops whose 1/8-res outputs are stitched, each output
+# cell taken from the crop it sits deepest inside. Scale never changes.
+# --------------------------------------------------------------------------
+HAILO_SIZES = (384, 640, 832)
+
+
+def _hef_dir() -> Path | None:
+    for c in (os.environ.get("HAILO_HEF_DIR"), REPO_ROOT / "models" / "hailo"):
+        if c and (Path(c) / "xfeat_640x640.hef").exists():
+            return Path(c)
+    return None
+
+
+def _import_hailo():
+    try:
+        return importlib.import_module("hailo_platform")
+    except ImportError:
+        # shortcut: HailoRT ships hailo_platform only as a Debian package, which
+        # bootstrap.sh's venv cannot see. Appended LAST so nothing the venv pins
+        # is shadowed. Upgrade if HailoRT ever publishes a wheel for this Python.
+        sysdir = "/usr/lib/python3/dist-packages"
+        if os.path.isdir(os.path.join(sysdir, "hailo_platform")) and sysdir not in sys.path:
+            sys.path.append(sysdir)
+        return importlib.import_module("hailo_platform")
+
+
+def _spans(length: int, size: int, margin: int = 64) -> list:
+    """Crop starts along one axis, and the 1/8-res output cells each crop owns.
+
+    `length` and `size` are multiples of 32 (XFeat's preprocess guarantees the
+    first), so every start is too, which keeps the network's stride-32 grid
+    aligned between a crop and the full image.
+    """
+    if length <= size:
+        return [(0, 0, length // 8)]
+    n = 1 + -(-(length - size) // (size - 2 * margin))
+    starts = [round(i * (length - size) / (n - 1) / 32) * 32 for i in range(n)]
+    cuts = [0] + [(starts[i + 1] + starts[i] + size) // 16 for i in range(n - 1)] + [length // 8]
+    return [(starts[i], cuts[i], cuts[i + 1]) for i in range(n)]
+
+
+class _TiledNet:
+    """Stands in for XFeat.net: CPU InstanceNorm, then `backend(size, crop)` on
+    each padded square crop, stitched back to one (feats, keypoints, heatmap)."""
+
+    def __init__(self, backend, sizes=HAILO_SIZES):
+        self.backend = backend
+        self.sizes = sorted(sizes)
+
+    def __call__(self, x):
+        import torch
+        import torch.nn.functional as F
+        assert x.shape[0] == 1, "batch of 1 only"
+        x = F.instance_norm(x.mean(dim=1, keepdim=True))
+        H, W = x.shape[-2:]
+        S = next((s for s in self.sizes if s >= max(H, W)), self.sizes[-1])
+        outs = None
+        for y0, ylo, yhi in _spans(H, S):
+            for x0, xlo, xhi in _spans(W, S):
+                crop = x[..., y0:y0 + S, x0:x0 + S]
+                crop = F.pad(crop, (0, S - crop.shape[-1], 0, S - crop.shape[-2]))
+                res = self.backend(S, crop)
+                if outs is None:
+                    outs = [torch.zeros((1, r.shape[1], H // 8, W // 8)) for r in res]
+                for o, r in zip(outs, res):
+                    o[..., ylo:yhi, xlo:xhi] = r[..., ylo - y0 // 8:yhi - y0 // 8,
+                                                 xlo - x0 // 8:xhi - x0 // 8]
+        return tuple(outs)
+
+
+class _HailoBackend:
+    """One configured HEF per size. FLOAT32 in and out, so HailoRT does the
+    (de)quantisation. Outputs are NHWC and named only by conv number, so they
+    are told apart by channel count: 64 feats, 65 keypoint logits, 1 heatmap."""
+
+    CHANNELS = (64, 65, 1)
+
+    def __init__(self, hef_dir: Path, sizes=HAILO_SIZES):
+        import torch
+        hp = _import_hailo()
+        self._torch = torch
+        params = hp.VDevice.create_params()
+        # ROUND_ROBIN lets the data layer and the processing layer, separate
+        # processes, share the one device.
+        params.scheduling_algorithm = hp.HailoSchedulingAlgorithm.ROUND_ROBIN
+        self.vd = hp.VDevice(params)
+        self.nets, self.npu_s, self.calls = {}, 0.0, 0
+        for s in sizes:
+            p = hef_dir / f"xfeat_{s}x{s}.hef"
+            if not p.exists():
+                continue
+            im = self.vd.create_infer_model(str(p))
+            im.input().set_format_type(hp.FormatType.FLOAT32)
+            for o in im.outputs:
+                o.set_format_type(hp.FormatType.FLOAT32)
+            cm = im.configure()
+            b = cm.create_bindings()
+            inbuf = np.empty((s, s, 1), np.float32)
+            b.input().set_buffer(inbuf)
+            bufs = {}
+            for o in im.outputs:
+                buf = np.empty(o.shape, np.float32)
+                b.output(o.name).set_buffer(buf)
+                bufs[buf.shape[-1]] = buf
+            if sorted(bufs) != sorted(self.CHANNELS):
+                raise RuntimeError(f"{p.name}: output channels {sorted(bufs)}, "
+                                   f"expected {sorted(self.CHANNELS)}")
+            self.nets[s] = (im, cm, b, inbuf, bufs)   # im/cm must stay referenced
+        if not self.nets:
+            raise RuntimeError(f"no xfeat_*.hef in {hef_dir}")
+
+    def __call__(self, s, crop):
+        _, cm, b, inbuf, bufs = self.nets[s]
+        inbuf[...] = crop[0, 0, :, :, None].numpy()
+        t = time.perf_counter()
+        cm.run([b], 10000)
+        self.npu_s += time.perf_counter() - t
+        self.calls += 1
+        return tuple(self._torch.from_numpy(bufs[c].copy()).permute(2, 0, 1)[None]
+                     for c in self.CHANNELS)
+
+
+class XFeatHailoMethod(XFeatMethod):
+    def available(self) -> tuple:
+        ok, why = super().available()
+        if not ok:
+            return ok, why
+        try:
+            _import_hailo()
+        except ImportError:
+            return False, "hailo_platform not found -- install HailoRT (hailo-all) on a board with a Hailo NPU"
+        if _hef_dir() is None:
+            return False, ("no xfeat_640x640.hef in models/hailo/ (or $HAILO_HEF_DIR). "
+                           "Compile with the Hailo DFC matching this board's HailoRT.")
+        return True, ""
+
+    def _load(self):
+        if self._x is not None:
+            return
+        super()._load()
+        self.backend = _HailoBackend(_hef_dir())
+        del self._x.net     # unregister the submodule, or nn.Module refuses a plain callable
+        self._x.net = _TiledNet(self.backend, sizes=tuple(self.backend.nets))
+
+    def describe(self) -> dict:
+        d = super().describe()
+        d["accelerator"] = "Hailo-10H"
         return d
 
 
@@ -738,6 +910,8 @@ REGISTRY = {
     "edgepoint2_s32": lambda **kw: EdgePoint2Method("edgepoint2_s32", **_ep2(kw)),
     "edgepoint2_s64": lambda **kw: EdgePoint2Method("edgepoint2_s64", **_ep2(kw)),
     "xfeat_lg":  lambda **kw: XFeatMethod("xfeat_lg", **_xf(kw)),
+    # Same XFeat + MNN, network on a Hailo-10H. Greyed out wherever there is none.
+    "xfeat_hailo": lambda **kw: XFeatHailoMethod("xfeat_hailo", **_xf(kw)),
     # Academic licence only -- measurable, never shippable. See the class.
     "ripepp":        lambda **kw: RIPEppMethod("ripepp", **_ripe(kw)),
     "ripepp_tokyo":  lambda **kw: RIPEppMethod("ripepp_tokyo", **_ripe(kw)),
