@@ -36,7 +36,10 @@ class DataLayer:
         self.cfg = cfg
         self.run_dir = run_dir
         self.running = True
-        self.paused = False
+        # `feed.start_paused`: open everything and hold the frames until the
+        # operator presses Resume -- so a recording or a demo starts at the
+        # first frame of the flight rather than wherever the boot finished.
+        self.paused = bool(cfg.get("data_layer.feed.start_paused", False))
         self.seq = 0
         self.state = VehicleState()
         self.board = device.detect()
@@ -81,7 +84,40 @@ class DataLayer:
         self.open_feed()
         self.open_gps()
 
-    def build_map(self) -> None:
+    def build_map(self, keep_on_fail: bool = False) -> bool:
+        """Build (or reuse) the store for the configured map and publish it.
+
+        At boot a map that cannot be built ends the process: there is nothing to
+        serve. From an operator command (`keep_on_fail`) it must not: the
+        previous store stays attached, DLE-15 says why, and the layer keeps
+        running. An exclusive accelerator held by the processing layer is not
+        a failure but a turn to wait for (DL-25): the processing layer releases
+        it on `set_method` and `release_device`.
+        """
+        t_wait = time.monotonic()
+        while True:
+            try:
+                return self._build_map()
+            except SystemExit:
+                if not keep_on_fail:
+                    raise
+                self.log.error("DLE-15", "see the error above")
+                return False
+            except Exception as exc:
+                busy = "OUT_OF_PHYSICAL_DEVICES" in repr(exc) or \
+                       "OUT_OF_PHYSICAL_DEVICES" in repr(exc.__cause__)
+                if busy and time.monotonic() - t_wait < 30.0:
+                    self.log.throttled("DL-25", 10.0, "Hailo-10H in use by the processing "
+                                                      "layer; retrying")
+                    self.publish_status(ready=False, note="waiting for the accelerator")
+                    time.sleep(1.0)
+                    continue
+                if not keep_on_fail:
+                    raise
+                self.log.error("DLE-15", f"{type(exc).__name__}: {exc}"[:300])
+                return False
+
+    def _build_map(self) -> bool:
         m = self.cfg.section("data_layer").get("map", {})
         source = self.cfg.resolve("data_layer.map.source")
         store_root = self.cfg.resolve("data_layer.map.store_dir", "stores")
@@ -121,6 +157,7 @@ class DataLayer:
             built_at=mf["built_at"], crs=mf.get("crs"),
             local_frame=bool(mf.get("local_frame", False)))
         self.publish_map()
+        return True
 
     def open_feed(self) -> None:
         fc = dict(self.cfg.section("data_layer").get("feed", {}))
@@ -287,6 +324,13 @@ class DataLayer:
                 break
             if frame is None:
                 self.log.step("DL-19", "end of feed")
+                # A dashboard test set ends with the layer parked rather than
+                # gone, so the operator can start the next one from the same
+                # page. Configs that do not ask for it keep exiting as before.
+                if str(self.cfg.get("data_layer.feed.on_end", "exit")) == "idle":
+                    self.paused = True
+                    self.log.step("DL-23", "pick a test set or a feed to continue")
+                    continue
                 break
 
             if isinstance(self.gps, ReplayGps):
@@ -403,6 +447,8 @@ class DataLayer:
                 self.log.step("DL-02", f"{msg['path']} = {msg.get('value')}")
                 if msg["path"].startswith("data_layer.feed"):
                     self.reopen_feed()
+            elif cmd == "load_testset":
+                self.load_testset(msg)
             elif cmd == "reopen_feed":
                 if msg.get("feed"):
                     for k, v in msg["feed"].items():
@@ -417,8 +463,63 @@ class DataLayer:
                     self.cfg.set("data_layer.map.method", msg["method"])
                 force = bool(msg.get("force", False))
                 self.cfg.set("data_layer.map.rebuild", force)
-                self.build_map()
+                self.build_map(keep_on_fail=True)
                 self.cfg.set("data_layer.map.rebuild", False)
+
+    def load_testset(self, msg: dict) -> None:
+        """Switch to an AnyVisLoc scene as ONE operation: its reference map, then
+        its frames, with the layer idling at the end instead of exiting.
+
+        The map and the feed must move together. Pointing the env80 feed at a
+        scene while the store still holds another reference matches every frame
+        against the wrong ground, and the only symptom is that nothing solves.
+        The scene must sit under data/AnyVisLoc, so a dashboard request cannot
+        point the layer at an arbitrary path.
+        """
+        from . import anyvisloc as A
+        root = (cfgmod.REPO_ROOT / "data" / "AnyVisLoc").resolve()
+        scene = (root / str(msg.get("scene", ""))).resolve()
+        mode = msg.get("mode", "satellite")
+        if scene.parent != root or not scene.is_dir() or mode not in ("aerial", "satellite"):
+            self.log.error("DLE-01", f"test set '{msg.get('scene')}' / '{mode}' is not a scene "
+                                     f"under data/AnyVisLoc")
+            return
+        try:
+            A.load_georeference(scene, mode)
+        except A.SceneError as exc:
+            self.log.emit(exc.code, str(exc))
+            return
+        self.paused = True
+        self.publish_status(ready=False, note=f"loading test set {scene.name} ({mode})")
+        keys = ("kind", "scene_dir", "source", "mode", "method")
+        before = {k: self.cfg.get(f"data_layer.map.{k}") for k in keys}
+        for path, value in (("data_layer.map.kind", "anyvisloc"),
+                            ("data_layer.map.scene_dir", str(scene)),
+                            ("data_layer.map.source", str(scene)),
+                            ("data_layer.map.mode", mode)):
+            self.cfg.set(path, value)
+        if msg.get("method"):
+            self.cfg.set("data_layer.map.method", msg["method"])
+        if not self.build_map(keep_on_fail=True):
+            # The old store is still attached; put the config back to match it
+            # and leave the old feed running, rather than half-switching.
+            for k, v in before.items():
+                self.cfg.set(f"data_layer.map.{k}", v)
+            self.paused = False
+            return
+        feed = {"type": "env80", "scene_dir": str(scene), "frames_dir": None, "mode": mode,
+                "envelope": True, "loop": False, "realtime": True, "on_end": "idle",
+                "agl_min_m": float(msg.get("agl_min_m", 50)),
+                "agl_max_m": float(msg.get("agl_max_m", 100)),
+                "view_angle_min_deg": float(msg.get("view_angle_min_deg", 80)),
+                "limit": int(msg.get("limit", 0) or 0)}
+        for k, v in feed.items():
+            self.cfg.set(f"data_layer.feed.{k}", v)
+        self.reopen_feed()
+        if self.feed is not None:
+            self.paused = False
+            self.log.step("DL-24", f"{scene.name}, {mode} reference, "
+                                   f"{self.feed.describe().get('frames')} frames")
 
     def reopen_feed(self) -> None:
         """Swap the feed on an operator's instruction, without dying if it fails.

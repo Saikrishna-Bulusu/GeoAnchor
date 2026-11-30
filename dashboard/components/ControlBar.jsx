@@ -10,6 +10,8 @@ const CONTROLLERS = ['pixhawk6c', 'pixhawk6x', 'cube-orange-plus', 'cubepilot-or
 const FEEDS = [
   { id: 'file', label: 'Video file (replay)' },
   { id: 'uvc', label: 'USB camera (live)' },
+  { id: 'csi', label: 'Pi camera, ribbon (live)' },
+  { id: 'camsim', label: 'Camera simulator (video)' },
   { id: 'rtsp', label: 'Network stream' },
   { id: 'env80', label: 'AnyVisLoc env80 (dataset)' },
   { id: 'gz', label: 'Gazebo camera (simulation)' },
@@ -25,9 +27,14 @@ export default function ControlBar({ layers, methods, disabled, loopMode, config
   const [err, setErr] = useState(null);
   const [cov, setCov] = useState(null);       // /api/covariance
   const [mapInfo, setMapInfo] = useState(null);
+  const [testsets, setTestsets] = useState(null);   // /api/testsets
 
   const loadCov = () => getJSON('/api/covariance').then(setCov).catch(() => setCov(null));
   useEffect(() => { loadCov(); }, [layers?.processing?.status?.config?.method]);
+  useEffect(() => {
+    if (disabled) return;
+    getJSON('/api/testsets').then(setTestsets).catch(() => setTestsets([]));
+  }, [disabled]);
 
   // Two of these controls ask before they apply, and the design marks them
   // "confirms" on the label so it is visible BEFORE the click rather than
@@ -81,6 +88,55 @@ export default function ControlBar({ layers, methods, disabled, loopMode, config
     : ['orb', 'sift', 'akaze', 'xfeat_mnn', 'xfeat_lg',
        'edgepoint2_t32', 'edgepoint2_s32', 'edgepoint2_s64'];
 
+  // MATCHER and RUNTIME are two controls over ONE identifier. The method name
+  // is what reaches the store id, the records and the results tables, so it
+  // stays the only thing sent; the survey's (family, runtime) is just how a
+  // person picks it. A runtime this matcher has no build for is shown and
+  // disabled with the reason, never silently mapped to something else.
+  const famOf = (m) => info(m).family || m;
+  const rtOf = (m) => info(m).runtime || 'cpu';
+  const current = pl.method || 'xfeat_mnn';
+  const family = famOf(current);
+  const families = methodNames.filter((m) => rtOf(m) === 'cpu' || !info(m).family);
+  const variants = methodNames.filter((m) => famOf(m) === family);
+  const RUNTIME_ORDER = [['cpu', 'CPU (PyTorch)'], ['onnx', 'ONNX Runtime'],
+    ['onnx8', 'ONNX Runtime 8-bit'], ['hailo', 'Hailo-10H']];
+  const applyMethod = async (m) => {
+    // The reference store holds descriptors from one extractor, so changing
+    // the matcher OR its runtime changes the store. The data layer is told
+    // first; its store id hashes the method in, so a method already built
+    // comes back from cache and only a new one costs preprocessing time.
+    await send('data', { cmd: 'rebuild_map', method: m });
+    await send('processing', { cmd: 'set_method', method: m });
+  };
+
+  // TEST SETS: AnyVisLoc scenes under data/AnyVisLoc, map and feed switched
+  // together by the data layer. A scene/reference with no frames inside the
+  // 50-100 m, >=80 deg envelope is listed and disabled with that count.
+  const tsOptions = (testsets || []).flatMap((t) => t.modes.map((mode) => ({
+    value: `${t.scene}|${mode}`, scene: t.scene, mode, n: t.in_envelope,
+    label: `${t.scene} · ${mode === 'aerial' ? 'aerial map (same flight)' : 'satellite map (older)'}`
+      + ` · ${t.in_envelope} of ${t.frames} frames`,
+  })));
+  const firstTs = tsOptions.find((o) => o.n > 0 && o.mode === 'satellite') || tsOptions.find((o) => o.n > 0);
+  const tsCurrent = dl.feed?.kind === 'env80' ? `${dl.feed.scene}|${dl.feed.mode}` : '';
+  const loadTestset = (o) => setPending({
+    kind: 'testset', value: o.value,
+    text: `Load ${o.scene} with its ${o.mode} map: ${o.n} frames inside the 50-100 m, `
+        + '>=80 deg envelope, played once against their own ground truth. The reference store is '
+        + `built for ${info(current).label || current} if it is not cached, so fixes stop until it is `
+        + 'ready; the data layer then idles at the end, ready for the next test set. The charts '
+        + 'restart from this test set; the session file keeps everything.',
+    apply: async () => {
+      // The Hailo-10H takes one process at a time. The data layer pauses its
+      // feed and starts the build (waiting up to 30 s for the device); the
+      // processing layer then frees the device and waits for the new map.
+      await send('data', { cmd: 'load_testset', scene: o.scene, mode: o.mode, method: current });
+      await send('processing', { cmd: 'release_device' });
+      await send('processing', { cmd: 'reset_prior' });
+    },
+  });
+
   // LIVE FIRST. `loopMode` is read from the config SNAPSHOT, which is the
   // boot-time YAML and never changes; `ol.loop_mode` is the value the output
   // layer is actually running and updates on `set_loop_mode`. Preferring the
@@ -115,31 +171,63 @@ export default function ControlBar({ layers, methods, disabled, loopMode, config
               Feed<span className="badge">confirms</span>
             </label>
             <select id="feed" disabled={disabled || busy === 'data'} value={dl.feed?.kind || 'file'}
-                    onChange={(e) => setPending({
-                      kind: 'feed', value: e.target.value,
-                      text: `Reopen the feed as "${FEEDS.find((f) => f.id === e.target.value)?.label}". `
-                          + 'The data layer closes the current source and re-opens; fixes stop '
-                          + 'until it is live again.',
-                      apply: () => send('data', { cmd: 'reopen_feed', feed: { type: e.target.value } }),
-                    })}>
-              {FEEDS.map((f) => <option key={f.id} value={f.id}>{f.label}</option>)}
+                    onChange={(e) => {
+                      // env80 needs a scene AND that scene's map; a bare
+                      // reopen pointed the feed at nothing. It loads a test set.
+                      if (e.target.value === 'env80') { if (firstTs) loadTestset(firstTs); return; }
+                      setPending({
+                        kind: 'feed', value: e.target.value,
+                        text: `Reopen the feed as "${FEEDS.find((f) => f.id === e.target.value)?.label}". `
+                            + 'The data layer closes the current source and re-opens; fixes stop '
+                            + 'until it is live again.',
+                        apply: () => send('data', { cmd: 'reopen_feed', feed: { type: e.target.value } }),
+                      });
+                    }}>
+              {FEEDS.map((f) => (
+                <option key={f.id} value={f.id} disabled={f.id === 'env80' && !firstTs}>
+                  {f.label}{f.id === 'env80' && testsets && !firstTs ? ' (no scenes in data/AnyVisLoc)' : ''}
+                </option>
+              ))}
             </select>
           </div>
 
           <div className="field">
-            <label className="label" htmlFor="method">Method</label>
-            <select id="method" disabled={disabled || busy === 'processing'} value={pl.method || 'xfeat_mnn'}
-                    onChange={async (e) => {
-                      // The reference store holds descriptors from one
-                      // extractor, so changing the matcher changes the store.
-                      // The data layer is told first; its store id hashes the
-                      // method in, so a method already built comes back from
-                      // cache and only a new one costs preprocessing time.
-                      const m = e.target.value;
-                      await send('data', { cmd: 'rebuild_map', method: m });
-                      await send('processing', { cmd: 'set_method', method: m });
+            <label className="label" htmlFor="testset">
+              Test set<span className="badge">confirms</span>
+            </label>
+            <select id="testset" disabled={disabled || busy === 'data' || !tsOptions.length} value={tsCurrent}
+                    onChange={(e) => {
+                      const o = tsOptions.find((x) => x.value === e.target.value);
+                      if (o) loadTestset(o);
                     }}>
-              {methodNames.map((m) => {
+              <option value="" disabled>
+                {testsets == null ? 'reading data/AnyVisLoc' : tsOptions.length ? 'none running' : 'no scenes in data/AnyVisLoc'}
+              </option>
+              {tsOptions.map((o) => (
+                <option key={o.value} value={o.value} disabled={!o.n}
+                        title={o.n ? '' : 'no frames inside the 50-100 m, >=80 deg envelope'}>
+                  {o.label}
+                </option>
+              ))}
+            </select>
+            <span className="note">
+              {dl.feed?.kind === 'env80'
+                ? `${dl.feed.scene}, ${dl.feed.mode} map: ${dl.feed.frames} frames, real AnyVisLoc ground truth (~0.5 m).`
+                : 'Real UAV frames with ground truth, against the scene\'s own map.'}
+            </span>
+          </div>
+
+          <div className="field">
+            <label className="label" htmlFor="method">Method</label>
+            <select id="method" disabled={disabled || busy === 'processing'} value={family}
+                    onChange={async (e) => {
+                      // Keep the runtime when the new matcher has it, else CPU.
+                      const fam = e.target.value;
+                      const same = methodNames.find((m) => famOf(m) === fam && rtOf(m) === rtOf(current)
+                                                          && info(m).available);
+                      await applyMethod(same || fam);
+                    }}>
+              {families.map((m) => {
                 const i = info(m);
                 return (
                   <option key={m} value={m} disabled={!i.available}
@@ -150,10 +238,36 @@ export default function ControlBar({ layers, methods, disabled, loopMode, config
               })}
             </select>
             {(() => {
-              const i = info(pl.method || 'xfeat_mnn');
+              const i = info(current);
               const text = i.available ? i.blurb : i.reason;
               return text ? <span className="note">{text}</span> : null;
             })()}
+          </div>
+
+          <div className="field">
+            <label className="label" htmlFor="runtime">Runtime</label>
+            <select id="runtime" disabled={disabled || busy === 'processing'} value={rtOf(current)}
+                    onChange={(e) => {
+                      const m = variants.find((v) => rtOf(v) === e.target.value);
+                      if (m) applyMethod(m);
+                    }}>
+              {RUNTIME_ORDER.map(([rt, label]) => {
+                const m = variants.find((v) => rtOf(v) === rt);
+                const ok = m && info(m).available;
+                return (
+                  <option key={rt} value={rt} disabled={!ok}
+                          title={!m ? `no ${label} build of this matcher` : ok ? info(m).label : info(m).reason}>
+                    {label}{!m ? ' (not for this matcher)' : ok ? '' : ' (unavailable)'}
+                  </option>
+                );
+              })}
+            </select>
+            <span className="note">
+              {variants.length > 1
+                ? `Same matcher, network on ${RUNTIME_ORDER.find(([r]) => r === rtOf(current))?.[1]}. `
+                  + 'Each runtime keeps its own reference store.'
+                : 'This matcher runs on the CPU only; ONNX and Hailo builds exist for XFeat + Nearest-Neighbour.'}
+            </span>
           </div>
 
           <div className="field">

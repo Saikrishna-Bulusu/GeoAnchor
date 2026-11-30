@@ -137,9 +137,160 @@ def sanity(fx: float, fy: float, width: int, rms: float) -> list:
     return bad
 
 
+class _Source:
+    """One read() -> (ok, frame) for either camera kind.
+
+    A ribbon (CSI) camera is read through the data layer's own CsiFeed, so the
+    calibration is taken in exactly the sensor mode and crop the pipeline will
+    run in: on the IMX477, 1280x720 comes from a cropped sensor mode, and
+    intrinsics measured in any other mode would be wrong for it."""
+
+    def __init__(self, a):
+        self.kind = a.source
+        if a.source == "csi":
+            from geoanchor.data_layer.feed import open_feed, FeedError
+            try:
+                self.feed = open_feed({"type": "csi", "camera": a.device, "width": a.width,
+                                       "height": a.height, "fps": 30.0})
+            except FeedError as exc:
+                raise SystemExit(f"{exc.code}: {exc}")
+            d = self.feed.describe()
+            self.size, self.desc = (d["width"], d["height"]), d
+            return
+        self.cap = cv2.VideoCapture(a.device)
+        if not self.cap.isOpened():
+            raise SystemExit(f"cannot open /dev/video{a.device}")
+        if a.fourcc:
+            self.cap.set(cv2.CAP_PROP_FOURCC, cv2.VideoWriter_fourcc(*a.fourcc))
+        self.cap.set(cv2.CAP_PROP_FRAME_WIDTH, a.width)
+        self.cap.set(cv2.CAP_PROP_FRAME_HEIGHT, a.height)
+        self.size = (int(self.cap.get(cv2.CAP_PROP_FRAME_WIDTH)),
+                     int(self.cap.get(cv2.CAP_PROP_FRAME_HEIGHT)))
+        self.desc = {"kind": "uvc", "device": a.device}
+
+    def read(self):
+        if self.kind == "csi":
+            frame, _, _ = self.feed.read()
+            return frame is not None, frame
+        return self.cap.read()
+
+    def release(self):
+        if self.kind == "csi":
+            self.feed.close()
+        else:
+            self.cap.release()
+
+
+class _Preview:
+    """What the camera sees, over HTTP, for the person holding the board.
+
+    Calibration is done by someone standing at the camera, not at this
+    terminal, so the progress lines are drawn onto the picture and served as an
+    MJPEG stream on --preview-port: open http://<board>:<port>/ on a laptop or
+    phone. /chessboard serves docs/chessboard.png full-screen, for the device
+    that shows the pattern."""
+
+    def __init__(self, port: int, board_png: Path):
+        import threading
+        from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+        self.jpeg, self.lock = None, threading.Lock()
+        prev = self
+
+        class H(BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def _send(self, body: bytes, ctype: str):
+                self.send_response(200)
+                self.send_header("Content-Type", ctype)
+                self.send_header("Content-Length", str(len(body)))
+                self.send_header("Cache-Control", "no-store")
+                self.end_headers()
+                self.wfile.write(body)
+
+            def do_GET(self):
+                if self.path == "/chessboard.png" and board_png.exists():
+                    return self._send(board_png.read_bytes(), "image/png")
+                if self.path == "/chessboard":
+                    return self._send(b"<!doctype html><meta name=viewport content='width=device-width'>"
+                                      b"<title>Chessboard</title><body style='margin:0;background:#fff;"
+                                      b"display:flex;align-items:center;justify-content:center;height:100vh'>"
+                                      b"<img src='/chessboard.png' style='max-width:100vw;max-height:100vh'>",
+                                      "text/html")
+                if self.path == "/stream":
+                    self.send_response(200)
+                    self.send_header("Content-Type", "multipart/x-mixed-replace; boundary=f")
+                    self.end_headers()
+                    try:
+                        while True:
+                            with prev.lock:
+                                j = prev.jpeg
+                            if j:
+                                self.wfile.write(b"--f\r\nContent-Type: image/jpeg\r\nContent-Length: "
+                                                 + str(len(j)).encode() + b"\r\n\r\n" + j + b"\r\n")
+                            time.sleep(0.12)
+                    except (BrokenPipeError, ConnectionResetError):
+                        return
+                return self._send(b"<!doctype html><meta name=viewport content='width=device-width'>"
+                                  b"<title>Camera calibration</title><body style='margin:0;background:#0d1117;"
+                                  b"color:#e6edf3;font:16px system-ui'><img src='/stream' style='width:100%'>"
+                                  b"<p style='padding:8px 12px'>Show the chessboard from "
+                                  b"<a style='color:#7fa6cc' href='/chessboard'>/chessboard</a> "
+                                  b"full-screen on another device.</p>", "text/html")
+
+        self.server = ThreadingHTTPServer(("0.0.0.0", port), H)
+        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+
+    def update(self, frame, lines, corners=None, pattern=None, found=False):
+        k = 960.0 / frame.shape[1]
+        img = cv2.resize(frame, None, fx=k, fy=k, interpolation=cv2.INTER_AREA)
+        if corners is not None:
+            cv2.drawChessboardCorners(img, pattern, corners * k, found)
+        y = 28
+        for text in lines:
+            cv2.putText(img, text, (12, y), cv2.FONT_HERSHEY_SIMPLEX, 0.7, (0, 0, 0), 4, cv2.LINE_AA)
+            cv2.putText(img, text, (12, y), cv2.FONT_HERSHEY_SIMPLEX, 0.7, (255, 255, 255), 1, cv2.LINE_AA)
+            y += 28
+        ok, j = cv2.imencode(".jpg", img, [cv2.IMWRITE_JPEG_QUALITY, 75])
+        if ok:
+            with self.lock:
+                self.jpeg = j.tobytes()
+
+    def close(self):
+        self.server.shutdown()
+
+
+def focus(a, src, prev) -> int:
+    """Stream the picture with its sharpness so the lens can be set by hand.
+    Higher is sharper; turn the focus ring for the peak, then back off a hair."""
+    t0, best = time.time(), 0.0
+    while time.time() - t0 < a.timeout:
+        ok, frame = src.read()
+        if not ok:
+            continue
+        g = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
+        sharp = float(cv2.Laplacian(g, cv2.CV_64F).var())
+        best = max(best, sharp)
+        mean = float(g.mean())
+        expo = "too dark" if mean < 50 else "too bright" if mean > 205 else "ok"
+        lines = [f"FOCUS  sharpness {sharp:7.1f}   best so far {best:7.1f}",
+                 f"brightness {mean:5.0f} ({expo})   {src.size[0]}x{src.size[1]}"]
+        if prev:
+            prev.update(frame, lines)
+        print(f"\r  {lines[0]}   {lines[1]}   ", end="", flush=True)
+    print()
+    return 0
+
+
 def main() -> int:
     ap = argparse.ArgumentParser()
-    ap.add_argument("--device", type=int, default=0)
+    ap.add_argument("--source", choices=["uvc", "csi"], default="uvc",
+                    help="uvc: a USB camera; csi: a Raspberry Pi ribbon camera, through the data layer's CsiFeed")
+    ap.add_argument("--device", type=int, default=0, help="/dev/videoN for uvc, camera index for csi")
+    ap.add_argument("--preview-port", type=int, default=0,
+                    help="serve the live picture, progress drawn on it, at http://<board>:PORT/")
+    ap.add_argument("--focus", action="store_true",
+                    help="only stream the picture with its sharpness, to set the lens; no calibration")
     ap.add_argument("--width", type=int, default=1280)
     ap.add_argument("--height", type=int, default=720)
     ap.add_argument("--fourcc", default="MJPG")
@@ -175,16 +326,18 @@ def main() -> int:
     a = ap.parse_args()
 
     nx, ny = a.pattern
-    cap = cv2.VideoCapture(a.device)
-    if not cap.isOpened():
-        print(f"cannot open /dev/video{a.device}")
-        return 2
-    if a.fourcc:
-        cap.set(cv2.CAP_PROP_FOURCC, cv2.VideoWriter_fourcc(*a.fourcc))
-    cap.set(cv2.CAP_PROP_FRAME_WIDTH, a.width)
-    cap.set(cv2.CAP_PROP_FRAME_HEIGHT, a.height)
-    got_w = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))
-    got_h = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
+    cap = _Source(a)
+    prev = _Preview(a.preview_port, REPO / "docs" / "chessboard.png") if a.preview_port else None
+    if prev:
+        print(f"live preview on port {a.preview_port}: open http://<this board>:{a.preview_port}/")
+    if a.focus:
+        try:
+            return focus(a, cap, prev)
+        finally:
+            cap.release()
+            if prev:
+                prev.close()
+    got_w, got_h = cap.size
     if (got_w, got_h) != (a.width, a.height):
         print(f"NOTE: asked for {a.width}x{a.height}, camera gave {got_w}x{got_h}. "
               f"The intrinsics below belong to {got_w}x{got_h}.")
@@ -215,6 +368,14 @@ def main() -> int:
         gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
         found, corners = cv2.findChessboardCorners(gray, (nx, ny), FLAGS)
         cov = tilt_coverage(tilts, a.min_tilt)
+        if prev:
+            missing = [d for d, n in cov.items() if n < need]
+            prev.update(frame, [
+                f"views {len(banked_img)}/{a.views}   board {'FOUND' if found else 'not found'}",
+                ("tilts still needed: " + ", ".join(missing)) if missing else "all four tilts covered",
+                f"rejected: blurred {rejected['blurred']}  moving {rejected['moving']}  "
+                f"similar {rejected['too similar']}   {time.time() - t0:.0f}/{a.timeout:.0f} s"],
+                corners if found else None, (nx, ny), found)
         if not found:
             if time.time() - last_note > 5.0:
                 print(f"  [{time.time()-t0:5.0f}s] no board in view "
@@ -297,6 +458,8 @@ def main() -> int:
         print(f"  [{time.time()-t0:5.0f}s] view {len(banked_img)}/{a.views}  "
               f"{lean}  {_cov(tilt_coverage(tilts, a.min_tilt), need)}")
     cap.release()
+    if prev:
+        prev.close()
 
     cov = tilt_coverage(tilts, a.min_tilt)
     print(f"\ntilt coverage: {_cov(cov, need)}   (need {need} each)")
@@ -326,7 +489,7 @@ def main() -> int:
              "sharpness_gate": sharp_gate,
              "sharpness_observed_median":
                  float(np.median(sharp_seen)) if sharp_seen else None,
-             "device": a.device, "width": got_w, "height": got_h,
+             "device": a.device, "source": a.source, "camera": cap.desc, "width": got_w, "height": got_h,
              "pattern": [nx, ny]}, indent=2))
         print(f"\nonly {len(banked_img)} views ({seen} detections). "
               f"Need at least 6, ideally {max(a.views, 15)}.")
@@ -415,7 +578,7 @@ def main() -> int:
 
     out = {"usable": not bad, "rejected_because": bad,
            "tilt_coverage": cov, "tilts": [[round(x, 3), round(y, 3)] for x, y in tilts],
-           "device": a.device, "width": got_w, "height": got_h,
+           "device": a.device, "source": a.source, "camera": cap.desc, "width": got_w, "height": got_h,
            "fourcc": a.fourcc, "pattern": [nx, ny],
            "views": len(kept), "views_captured": len(kept) + len(dropped),
            "dropped": dropped,

@@ -148,7 +148,7 @@ export function verdict(recs, upto, B, cfg) {
 
 // ---------------------------------------------------------------- map -----
 
-function sizeCanvas(cv) {
+export function sizeCanvas(cv) {
   const dpr = Math.min(window.devicePixelRatio || 1, 2);
   const box = cv.getBoundingClientRect();
   const w = Math.max(1, Math.round(box.width * dpr)), h = Math.max(1, Math.round(box.height * dpr));

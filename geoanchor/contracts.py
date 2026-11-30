@@ -66,7 +66,7 @@ class FramePacket:
     t_capture_mono: float         # compensates delay from this, so it must be true.
     width: int                    # of the JPEG payload, i.e. what the matcher
     height: int                   # sees -- NOT the sensor's own frame size.
-    feed: str                     # "uvc" | "file" | "rtsp"
+    feed: str                     # "uvc" | "csi" | "camsim" | "file" | "rtsp"
     altitude_m: float = None
     roll_deg: float = None
     pitch_deg: float = None

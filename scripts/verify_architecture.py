@@ -107,6 +107,49 @@ def main() -> int:
     check("L3", "real MAVLink decoded by ArduPilot's own logic round-trips",
           passed, tail[-1] if tail else r.stdout.strip().splitlines()[-1:] or "see output")
 
+    # ------------------------------------------------------- NPU tiling
+    # xfeat_hailo pads/crops images into fixed-size HEFs. Checked here with the
+    # CPU network standing in for the NPU, so it runs on every board.
+    print("\n\033[1mNPU tiling (xfeat_hailo, CPU stand-in)\033[0m")
+    from geoanchor import methods as M
+    ok, why = M.build("xfeat_mnn").available()
+    # Real imagery, not noise: on noise thousands of keypoints tie on score and
+    # top-k reorders on any perturbation, so agreement measures ties, not tiling.
+    import cv2
+    src = cfg.resolve("data_layer.map.source")
+    img = cv2.imread(str(src), cv2.IMREAD_COLOR) if ok and src and src.exists() else None
+    if ok and (img is None or min(img.shape[:2]) < 2600):
+        ok, why = False, f"reference map not readable as an image: {src}"
+    if not ok:
+        check("L2", "padding into a fixed-size HEF is exact", False, why, required=False)
+    else:
+        import numpy as np
+        import torch
+        m = M.build("xfeat_mnn"); m._load()
+        x, net = m._x, m._x.net
+        net.norm = torch.nn.Identity()          # _TiledNet normalises on the CPU itself
+        tiled = M._TiledNet(lambda s, c: net(c))
+        whole = M._TiledNet(lambda s, c: net(c), sizes=(4096,))
+        img = np.ascontiguousarray(img[1500:2524, 1200:2224])
+
+        def kp_agree(h, w):
+            t = torch.from_numpy(img[:h, :w, ::-1].copy()).permute(2, 0, 1).float()[None]
+            with torch.inference_mode():
+                xp, _, _ = x.preprocess_tensor(t)
+                diff = max(float((a - b).abs().max()) for a, b in zip(whole(xp), tiled(xp)))
+                del x.net; x.net = whole
+                ka = x.detectAndCompute(t, top_k=4096)[0]["keypoints"].numpy()
+                del x.net; x.net = tiled
+                kb = x.detectAndCompute(t, top_k=4096)[0]["keypoints"].numpy()
+            d = np.sqrt(((ka[:, None] - kb[None]) ** 2).sum(-1)).min(1)
+            return diff, float(np.mean(d < 1.0))
+
+        diff, _ = kp_agree(320, 416)
+        check("L2", "padding into a fixed-size HEF is exact", diff < 1e-4, f"max diff {diff:.2e}")
+        _, same = kp_agree(1024, 1024)
+        check("L2", "stitched 832 px crops keep the full-image keypoints", same >= 0.9,
+              f"{same:.1%} within 1 px on a 1024 px image")
+
     # ----------------------------------------------------------- prerequisites
     print("\n\033[1mPrerequisites\033[0m")
     store_dir = cfg.resolve("data_layer.map.store_dir", "stores")

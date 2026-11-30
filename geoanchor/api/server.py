@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
 import threading
 import time
 from collections import deque
@@ -45,6 +46,8 @@ except ImportError as _exc:                      # only the API process needs th
 
 MAX_LOGS = 400
 MAX_RECORDS = 5000
+HEALTH_EVERY_S = 2.0
+HEALTH_KEEP = 1800          # one hour at 2 s
 
 
 def _frame_summary(header: dict) -> dict:
@@ -92,10 +95,35 @@ class Hub:
         self.loop: asyncio.AbstractEventLoop = None
         self._stop = threading.Event()
         self._ctl: dict = {}
+        # Board health over time. The API samples it itself, every
+        # HEALTH_EVERY_S, so the history exists even while every layer is down
+        # -- which is exactly when someone wants to know if the board is hot.
+        self.health: deque = deque(maxlen=HEALTH_KEEP)
+        self._testsets: dict = {}
 
     # -- bus ---------------------------------------------------------------
     def start(self) -> None:
         threading.Thread(target=self._pump, name="hub", daemon=True).start()
+        threading.Thread(target=self._sample_health, name="health", daemon=True).start()
+
+    def _sample_health(self) -> None:
+        board = device.detect()
+        try:
+            import psutil
+            psutil.cpu_percent(None)
+        except ImportError:                       # history still has temp and power
+            psutil = None
+        while not self._stop.wait(HEALTH_EVERY_S):
+            row = {"t_unix": time.time(), "temp_c": device.read_temp_c(),
+                   "power_w": device.read_power_w(board), "throttled": device.throttled()}
+            if psutil is not None:
+                vm = psutil.virtual_memory()
+                row.update(cpu_pct=psutil.cpu_percent(None),
+                           ram_used_gb=round((vm.total - vm.available) / 2 ** 30, 2),
+                           ram_total_gb=round(vm.total / 2 ** 30, 2),
+                           load_1m=round(os.getloadavg()[0], 2))
+            with self.lock:
+                self.health.append(row)
 
     def _pump(self) -> None:
         sub = Subscriber(
@@ -116,6 +144,11 @@ class Hub:
                 header["description"] = C.describe(header["code"])
                 self.logs.append(header)
                 push = ("log", header)
+                # A test set was loaded: earlier fixes are a different map and
+                # truth. The dashboard clears on the same code (useTelemetry).
+                if header["code"] == "DL-24":
+                    self.records.clear()
+                    self.fixes.clear()
             elif topic == K.T_STATUS:
                 self.status[header["layer"]] = header
                 push = ("status", header)
@@ -237,6 +270,40 @@ def create_app(cfg: cfgmod.Config):
         with hub.lock:
             rows = [r for r in hub.records if r["time_step"] > since]
         return {"since": since, "count": len(rows), "records": rows}
+
+    @app.get("/api/board/history")
+    def board_history(since: float = 0.0):
+        with hub.lock:
+            rows = [r for r in hub.health if r["t_unix"] > since]
+        return {"every_s": HEALTH_EVERY_S, "rows": rows}
+
+    @app.get("/api/testsets")
+    def testsets():
+        """AnyVisLoc scenes under data/AnyVisLoc that the data layer can load,
+        with the frame count left after the 50-100 m / >=80 deg envelope. The
+        count reads only two small arrays per frame and is cached per scene."""
+        from ..data_layer import anyvisloc as A
+        root = cfgmod.REPO_ROOT / "data" / "AnyVisLoc"
+        out = []
+        if not root.is_dir():
+            return out
+        for d in sorted(p for p in root.iterdir() if p.is_dir() and p.name.startswith("Scene_")):
+            try:
+                ref = json.loads(next(d.glob("L??_reference.json")).read_text())
+            except (StopIteration, ValueError, OSError):
+                continue
+            key = (d.name, len(list(d.glob("L??_????.npz"))))
+            if key not in hub._testsets:
+                try:
+                    frames = A.list_frames(d)
+                    georef = A.load_georeference(d, next(iter(ref.get("modes", {"satellite": 0}))))
+                    kept = A.envelope_filter(frames, georef)
+                    hub._testsets[key] = {"frames": len(frames), "in_envelope": len(kept)}
+                except Exception as exc:
+                    hub._testsets[key] = {"frames": 0, "in_envelope": 0, "error": str(exc)}
+            out.append({"scene": d.name, "modes": sorted(ref.get("modes", {})),
+                        **hub._testsets[key]})
+        return out
 
     @app.get("/api/runs")
     def runs():

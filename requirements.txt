@@ -22,3 +22,7 @@ tqdm                             # NOT ours: accelerated_features/modules/xfeat.
 # torch and kornia are installed by bootstrap.sh, not from here. On aarch64 the
 # plain `pip install torch` resolves to a CUDA build from PyPI, which is wrong
 # on every board this project targets, so the wheel has to be chosen by hand.
+
+# runtime picker (xfeat_onnx, xfeat_onnx8) and the dashboard Pi health panel
+onnxruntime>=1.20
+psutil>=5.9

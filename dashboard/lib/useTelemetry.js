@@ -139,6 +139,14 @@ function reduce(prev, msg) {
           : 0,
       };
     case 'log':
+      // DL-24: a test set was loaded, map and feed switched together. The
+      // fixes before it belong to a different map and a different truth, so
+      // the charts and the fix-quality numbers restart here rather than
+      // pooling two datasets into one median. The API drops its own buffer on
+      // the same code, so a reconnect agrees. The session file keeps all of it.
+      if (data.code === 'DL-24') {
+        return { ...prev, logs: [...prev.logs, data].slice(-400), records: [], fixes: [] };
+      }
       return { ...prev, logs: [...prev.logs, data].slice(-400) };
     case 'status':
       return { ...prev, layers: { ...prev.layers, [data.layer]: { status: data, live: true } } };

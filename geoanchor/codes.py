@@ -45,6 +45,9 @@ DL = {
     # it belongs at the end of the layer's life. See "Step codes" in CLAUDE.md.
     "DL-21": "feed rate re-paced to the processing layer",
     "DL-22": "static bench altitude in use -- no real altitude source",
+    "DL-23": "feed ended -- layer idle and reporting, waiting for the next feed",
+    "DL-24": "test set loaded -- reference map and feed switched together",
+    "DL-25": "accelerator held by another process -- waiting to build the store",
 }
 DLE = {
     "DLE-01": "configuration invalid or missing a required key",
@@ -61,6 +64,7 @@ DLE = {
     "DLE-12": "altitude outside the 50-100 m AGL envelope",
     "DLE-13": "no camera intrinsics configured -- undistortion skipped",
     "DLE-14": "fps: auto requested on a feed whose rate this layer does not control",
+    "DLE-15": "map rebuild failed -- previous map kept, layer still running",
 }
 DLDE = {
     "DLDE-01": "camera device node not present",
@@ -96,6 +100,7 @@ PL = {
     "PL-17": "fix published",
     "PL-18": "layer stopped cleanly",
     "PL-19": "data layer reported end of feed -- link watchdog stood down",
+    "PL-20": "accelerator released -- the method reopens it on the next frame",
 }
 PLE = {
     "PLE-01": "no map packet yet -- waiting, not failing",

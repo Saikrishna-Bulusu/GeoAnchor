@@ -202,19 +202,24 @@ def build_store(source: Path, store_root: Path, method_name: str, tile_px: int =
 
 def _tile_loop(plan, method, store, tmp, read_window, progress):
     entries, total_kp = [], 0
-    for i, (r, c, x0, y0, w, h) in enumerate(plan):
-        window = read_window(x0, y0, w, h)
-        f = method.detect(window)
-        kp = f.kpts.copy()
-        if len(kp):
-            kp[:, 0] += x0      # tile pixels -> map pixels, stored once
-            kp[:, 1] += y0      # so the runtime never has to remember an offset
-        entries.append(store.write_tile(tmp, Tile(
-            row=r, col=c, x0=x0, y0=y0, width=w, height=h,
-            kpts=kp, desc=f.desc, scores=f.scores)))
-        total_kp += len(kp)
-        if progress:
-            progress(i + 1, len(plan), total_kp)
+    try:
+        for i, (r, c, x0, y0, w, h) in enumerate(plan):
+            window = read_window(x0, y0, w, h)
+            f = method.detect(window)
+            kp = f.kpts.copy()
+            if len(kp):
+                kp[:, 0] += x0      # tile pixels -> map pixels, stored once
+                kp[:, 1] += y0      # so the runtime never has to remember an offset
+            entries.append(store.write_tile(tmp, Tile(
+                row=r, col=c, x0=x0, y0=y0, width=w, height=h,
+                kpts=kp, desc=f.desc, scores=f.scores)))
+            total_kp += len(kp)
+            if progress:
+                progress(i + 1, len(plan), total_kp)
+    finally:
+        # Hand an exclusive device (Hailo-10H) straight back: the processing
+        # layer is waiting to match with the same network on the same device.
+        method.release()
     return entries, total_kp
 
 

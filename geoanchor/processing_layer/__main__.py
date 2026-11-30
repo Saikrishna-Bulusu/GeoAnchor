@@ -101,6 +101,19 @@ class ProcessingLayer:
         if not ok:
             self.log.error("PLE-03", f"{name}: {why}")
             return False
+        # The old method lets go of its device first, or a switch from one
+        # Hailo method to another (or the data layer's store build) finds the
+        # Hailo-10H still held by an object nobody uses.
+        if getattr(self, "method", None) is not None and self.method.release():
+            self.log.step("PL-20", self.method_name)
+        if m.exclusive_device:
+            # Not warmed here. The data layer is about to build this method's
+            # store on the same device, and only one process can hold it; the
+            # first frame after the store is attached opens it instead.
+            self.method, self.method_name = m, name
+            self.log.step("PL-05", name, warmup_ms=None,
+                          note=f"{m.exclusive_device} opens on the first frame")
+            return True
         t0 = time.perf_counter()
         try:
             m.detect(np.zeros((64, 64, 3), np.uint8))     # force the weight load now
@@ -140,6 +153,18 @@ class ProcessingLayer:
         self.store, self.manifest, self.map_id = store, manifest, header["store_id"]
         self.log.step("PL-07", f"{manifest['n_tiles']} tiles, {manifest['n_keypoints']} keypoints, "
                                f"{manifest['gsd_m_px']:.4f} m/px")
+        if self.method is not None and self.method.exclusive_device:
+            # The data layer publishes the map only after its store build has
+            # handed the device back, so this is the earliest safe moment to
+            # open it. Opening here rather than on the first frame keeps the
+            # seconds of model load out of that frame's latency.
+            t0 = time.perf_counter()
+            try:
+                self.method.detect(np.zeros((64, 64, 3), np.uint8))
+                self.log.step("PL-05", self.method_name,
+                              warmup_ms=round((time.perf_counter() - t0) * 1000, 1))
+            except Exception as exc:
+                self.log.error("PLE-03", f"{self.method_name} failed to initialise: {exc}")
         self.log.step("PL-08", "ready")
 
     # A finite feed ends: 60 frames of replay, or a file that runs out. From
@@ -416,6 +441,17 @@ class ProcessingLayer:
             elif cmd == "reset_prior":
                 self.prior = None
                 self.log.step("PL-11", "prior cleared, next fix is a cold start")
+            elif cmd == "release_device":
+                # Sent with a test-set load: the data layer may need the same
+                # exclusive device to build the new scene's store. Releasing is
+                # not enough on its own -- the next queued frame would reopen
+                # it under the data layer. So the layer also PARKS: it drops
+                # the store and waits for the next map packet, which the data
+                # layer publishes only after its build has let the device go.
+                if self.method is not None and self.method.exclusive_device:
+                    self.method.release()
+                    self.store, self.map_id, self.prior = None, None, None
+                    self.log.step("PL-20", f"{self.method_name}; waiting for the next map")
             elif cmd == "set" and "path" in msg:
                 self.cfg.set(msg["path"], msg.get("value"))
                 self.log.step("PL-02", f"{msg['path']} = {msg.get('value')}")

@@ -560,3 +560,10 @@ input[type=range] { accent-color: var(--accent); }
 /* Nothing may scroll the page sideways. Wide content scrolls inside its own
    box; this is the backstop for anything that slips through. */
 html, body { max-width: 100%; overflow-x: hidden; }
+
+/* ── stage legend (Time per fix, by stage) ────────────────────────────────── */
+/* Same mono caption size as the chart titles; the swatches carry the ordered
+   steel ramp the bars use, so identity is never colour alone -- every stage is
+   also named here. */
+.stage-legend { display: flex; flex-wrap: wrap; gap: 4px 12px; font: 11px var(--mono); color: var(--ink-dim); }
+.stage-legend i { display: inline-block; width: 9px; height: 9px; margin-right: 5px; vertical-align: -1px; }

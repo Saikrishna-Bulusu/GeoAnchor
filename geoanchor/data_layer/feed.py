@@ -276,6 +276,241 @@ class UvcFeed(Feed):
         return d
 
 
+def _import_picamera2():
+    """Picamera2 comes from Raspberry Pi OS (python3-picamera2), not from pip:
+    it binds the board's own libcamera build. The venv does not see system
+    packages, so on ImportError the system dist-packages of THIS interpreter's
+    base install are appended -- derived from sys.base_prefix, never a literal
+    path -- after the venv's own, so the venv still wins every other import."""
+    try:
+        from picamera2 import Picamera2
+        return Picamera2
+    except ImportError:
+        import sys
+        dist = Path(sys.base_prefix) / "lib" / "python3" / "dist-packages"
+        if dist.is_dir() and str(dist) not in sys.path:
+            sys.path.append(str(dist))
+        from picamera2 import Picamera2
+        return Picamera2
+
+
+class CsiFeed(Feed):
+    """A Raspberry Pi camera on the ribbon (CSI) connector, through libcamera.
+
+    On a Pi 5 a CSI sensor delivers raw Bayer to the PiSP ISP; there is no
+    plain V4L2 node that cv2.VideoCapture can read a picture from, which is why
+    this is not UvcFeed. It keeps UvcFeed's two rules for the same reasons: a
+    thread drains the camera and keeps only the NEWEST frame, and each frame is
+    stamped with the sensor's own timestamp rather than the time it happened to
+    be collected, so the capture age is reported instead of hidden.
+
+    A ribbon camera is probed once, at boot (camera_auto_detect=1): one plugged
+    in afterwards is invisible until a reboot, and that is the usual DLDE-01.
+    """
+    kind = "csi"
+    _DEAD_AFTER_S = 2.0
+
+    def __init__(self, camera: int = 0, width: int = 1280, height: int = 720, fps: float = 30.0):
+        import threading
+
+        try:
+            Picamera2 = _import_picamera2()
+        except ImportError as exc:
+            raise FeedError("DLE-01", f"picamera2 unavailable ({exc}) -- install python3-picamera2")
+        try:
+            cams = Picamera2.global_camera_info()
+        except Exception as exc:
+            raise FeedError("DLDE-02", f"libcamera did not answer: {exc}")
+        if int(camera) >= len(cams):
+            raise FeedError("DLDE-01", f"no CSI camera {camera} ({len(cams)} detected). A ribbon "
+                                       "camera is only probed at boot: reseat it with the board "
+                                       "off and power on. A Pi 5 needs the 22-pin cable.")
+        self.camera, self.model = int(camera), cams[int(camera)].get("Model", "?")
+        self.requested = (int(width), int(height), float(fps))
+        try:
+            self.cam = Picamera2(self.camera)
+            # RGB888 in libcamera is B,G,R in memory -- OpenCV's order as is.
+            conf = self.cam.create_video_configuration(
+                main={"size": (int(width), int(height)), "format": "RGB888"},
+                buffer_count=4, controls={"FrameRate": float(fps)})
+            self.cam.configure(conf)
+            self.cam.start()
+        except Exception as exc:
+            raise FeedError("DLDE-02", f"cannot start CSI camera {camera} ({self.model}): {exc}")
+        size = self.cam.camera_configuration()["main"]["size"]
+        self.actual = {"width": int(size[0]), "height": int(size[1]), "fps": float(fps)}
+
+        self.index = 0
+        self._lock = threading.Lock()
+        self._stop = threading.Event()
+        self._latest = None
+        self._fail_streak = 0
+        self._thread = threading.Thread(target=self._pump, name="csi-drain", daemon=True)
+        self._thread.start()
+
+    def _pump(self) -> None:
+        while not self._stop.is_set():
+            try:
+                req = self.cam.capture_request()
+            except Exception:
+                self._fail_streak += 1
+                if self._stop.wait(0.01):
+                    break
+                continue
+            try:
+                frame = req.make_array("main").copy()
+                ts_ns = req.get_metadata().get("SensorTimestamp")
+            finally:
+                req.release()
+            self._fail_streak = 0
+            t_mono, t_unix, age_ms = self._stamp(ts_ns)
+            with self._lock:
+                self._latest = (frame, t_unix, t_mono, age_ms)
+
+    @staticmethod
+    def _stamp(ts_ns) -> tuple:
+        """libcamera stamps the start of exposure on the kernel's monotonic
+        clock; an implausible value falls back to now and reports no age."""
+        now_mono, now_unix = time.monotonic(), time.time()
+        if ts_ns:
+            for clk in (time.CLOCK_BOOTTIME, time.CLOCK_MONOTONIC):
+                age_s = time.clock_gettime(clk) - ts_ns / 1e9
+                if 0.0 <= age_s <= 5.0:
+                    return now_mono - age_s, now_unix - age_s, age_s * 1000.0
+        return now_mono, now_unix, None
+
+    def read(self) -> tuple:
+        deadline = time.monotonic() + self._DEAD_AFTER_S
+        while True:
+            with self._lock:
+                latest, self._latest = self._latest, None
+            if latest is not None:
+                break
+            if not self._thread.is_alive() or time.monotonic() > deadline:
+                raise FeedError("DLDE-03", f"CSI camera stopped returning frames "
+                                           f"({self._fail_streak} consecutive failed reads)")
+            time.sleep(0.002)
+        frame, t_unix, t_mono, age_ms = latest
+        self.index += 1
+        meta = {"frame_index": self.index, "t_capture_mono": t_mono}
+        if age_ms is not None:
+            meta["capture_age_ms"] = round(age_ms, 1)
+        return frame, t_unix, meta
+
+    def close(self) -> None:
+        self._stop.set()
+        if self._thread.is_alive():
+            self._thread.join(timeout=1.0)
+        try:
+            self.cam.stop()
+            self.cam.close()
+        except Exception:
+            pass
+
+    def describe(self) -> dict:
+        d = {"kind": "csi", "camera": self.camera, "model": self.model}
+        d.update(self.actual)
+        rw, rh, _ = self.requested
+        if (rw, rh) != (self.actual["width"], self.actual["height"]):
+            d["negotiated_down_from"] = f"{rw}x{rh}"
+        return d
+
+
+class CamSimFeed(Feed):
+    """A video played as a CAMERA: the flight video stands in for the sensor.
+
+    Unlike FileFeed, which hands over every frame in order and waits for the
+    consumer, this runs on its own clock like CsiFeed and UvcFeed: a thread
+    produces frames at the video's rate whether or not anyone is reading,
+    stamps each when it is "exposed", and keeps only the newest. A pipeline
+    that cannot keep up loses frames at the source, exactly as it would on the
+    aircraft, and the capture age of what it does get is reported.
+
+    The sidecar row travels WITH its frame, as the autopilot's altitude and
+    attitude would arrive alongside the image, so dropping a frame drops its
+    telemetry too and nothing can drift out of step.
+    """
+    kind = "camsim"
+    _DEAD_AFTER_S = 2.0
+
+    def __init__(self, path, sidecar=None, fps: float = 0.0, loop: bool = True):
+        import threading
+
+        self.path = Path(path)
+        if not self.path.exists():
+            raise FeedError("DLE-02", f"camera-simulator video does not exist: {self.path}")
+        self.cap = cv2.VideoCapture(str(self.path))
+        if not self.cap.isOpened():
+            raise FeedError("DLE-08", f"cannot decode {self.path}")
+        native = float(self.cap.get(cv2.CAP_PROP_FPS) or 0.0)
+        self.fps = float(fps) if fps and float(fps) > 0 else (native or 10.0)
+        self.n_frames = int(self.cap.get(cv2.CAP_PROP_FRAME_COUNT) or 0)
+        self.sidecar = _load_sidecar(sidecar)
+        self.loop = bool(loop)
+        self.produced = self.consumed = self.laps = 0
+        self._ended = False
+        self.index = 0
+        self._lock = threading.Lock()
+        self._stop = threading.Event()
+        self._latest = None
+        self._thread = threading.Thread(target=self._pump, name="camsim", daemon=True)
+        self._thread.start()
+
+    def _pump(self) -> None:
+        period, k, nxt = 1.0 / self.fps, 0, time.monotonic()
+        while not self._stop.is_set():
+            ok, frame = self.cap.read()
+            if not ok:
+                if not self.loop:
+                    self._ended = True
+                    return
+                self.cap.set(cv2.CAP_PROP_POS_FRAMES, 0)
+                k, self.laps = 0, self.laps + 1
+                continue
+            # the sensor's clock: one frame per period, never waiting for a reader
+            delay = nxt - time.monotonic()
+            if delay > 0 and self._stop.wait(delay):
+                return
+            nxt = max(nxt + period, time.monotonic() - period)
+            meta = dict(self.sidecar[k]) if k < len(self.sidecar) else {}
+            meta["frame_index"] = k
+            with self._lock:
+                self._latest = (frame, time.time(), time.monotonic(), meta)
+            self.produced += 1
+            k += 1
+
+    def read(self) -> tuple:
+        deadline = time.monotonic() + self._DEAD_AFTER_S
+        while True:
+            with self._lock:
+                latest, self._latest = self._latest, None
+            if latest is not None:
+                break
+            if self._ended:
+                return None, None, {}
+            if not self._thread.is_alive() or time.monotonic() > deadline:
+                raise FeedError("DLDE-03", "camera simulator stopped producing frames")
+            time.sleep(0.002)
+        frame, t_unix, t_mono, meta = latest
+        self.consumed += 1
+        self.index += 1
+        meta["t_capture_mono"] = t_mono
+        meta["capture_age_ms"] = round((time.monotonic() - t_mono) * 1000.0, 1)
+        return frame, t_unix, meta
+
+    def close(self) -> None:
+        self._stop.set()
+        if self._thread.is_alive():
+            self._thread.join(timeout=1.0)
+        self.cap.release()
+
+    def describe(self) -> dict:
+        return {"kind": "camsim", "path": str(self.path), "frames": self.n_frames, "fps": self.fps,
+                "loop": self.loop, "laps": self.laps, "produced": self.produced,
+                "dropped_at_source": max(0, self.produced - self.consumed),
+                "sidecar": len(self.sidecar)}
+
+
 class RtspFeed(Feed):
     kind = "rtsp"
 
@@ -529,6 +764,13 @@ def open_feed(cfg: dict) -> Feed:
         return UvcFeed(cfg.get("device", 0), cfg.get("width", 1280),
                        cfg.get("height", 720), cfg.get("fps", 30.0),
                        cfg.get("fourcc", "MJPG"))
+    if kind == "camsim":
+        return CamSimFeed(cfg["path"], sidecar=cfg.get("sidecar"),
+                          fps=0.0 if cfg.get("fps") == "auto" else float(cfg.get("fps") or 0.0),
+                          loop=cfg.get("loop", True))
+    if kind == "csi":
+        return CsiFeed(cfg.get("camera", 0), cfg.get("width", 1280),
+                       cfg.get("height", 720), cfg.get("fps", 30.0))
     if kind == "rtsp":
         return RtspFeed(cfg["url"])
     if kind == "gz":

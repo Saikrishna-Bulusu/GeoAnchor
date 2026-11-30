@@ -2,10 +2,12 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import CameraView from '@/components/CameraView';
 import ControlBar from '@/components/ControlBar';
+import { useHealth } from '@/components/HealthCharts';
 import LayerCards from '@/components/LayerCards';
 import MetricChart from '@/components/MetricChart';
 import PipelineStrip from '@/components/PipelineStrip';
 import RecordTable from '@/components/RecordTable';
+import StageChart, { StageLegend, stageRows, STAGES } from '@/components/StageChart';
 import StepProgress from '@/components/StepProgress';
 import TrackMap, { fitView } from '@/components/TrackMap';
 import { apiBase, downloadJSON, getJSON } from '@/lib/api';
@@ -97,6 +99,8 @@ export default function Page() {
   }, [mode]);
 
   const records = state.records || [];
+  // The board over time. Live only: a session file carries no health history.
+  const health = useHealth(mode === 'live' && connected);
   const rows = useMemo(() => toRows(records), [records]);
   const budget = state.config?.processing_layer?.latency_budget_ms ?? 250;
   // THE BANNER MUST DESCRIBE THE FEED THAT IS RUNNING, not a key left over in
@@ -110,10 +114,16 @@ export default function Page() {
   //
   // The warning is still correct for what it was written for: a `file` feed
   // playing demo/flight.mp4, whose frames were cut from the reference image.
-  const feedType = state.config?.data_layer?.feed?.type || 'file';
+  //
+  // And live, the feed is the one the DATA LAYER reports, not the API's
+  // snapshot: the snapshot is the boot-time YAML and does not move when the
+  // feed is reopened or a test set is loaded from this page, so a run that
+  // booted on demo/flight.mp4 kept the banner over real AnyVisLoc frames.
+  const liveFeed = state.layers?.data?.status?.config?.feed;
+  const feedType = liveFeed?.kind || state.config?.data_layer?.feed?.type || 'file';
+  const feedPath = liveFeed ? liveFeed.path : state.config?.data_layer?.feed?.path;
   const synthetic = state.header?.synthetic_from_reference
-    || (feedType === 'file'
-        && String(state.config?.data_layer?.feed?.path || '').includes('demo/flight'));
+    || ((feedType === 'file' || feedType === 'camsim') && String(feedPath || '').includes('demo/flight'));
 
   const cfg = useMemo(() => ({
     ...CFG,
@@ -583,6 +593,56 @@ export default function Page() {
           ))}
         </div>
       </Panel>
+
+      {/* ── where each fix's time went ──────────────────────────────────── */}
+      <Panel title="Time per fix, by stage"
+             info={<>One bar per fix, split by the processing layer&rsquo;s own <code>stage_ms</code>.
+               &ldquo;Other&rdquo; is the rest of the fix&rsquo;s latency (bus, queueing,
+               covariance), so a bar is as tall as that fix on the Latency graph. Hover a bar to
+               read it and to place that fix on the map; the zoom follows the graphs above.
+               Outlined in red: a rejected fix.</>}
+             meta={(() => {
+               const st = stageRows(records);
+               if (!st.length) return 'no fixes yet';
+               const med = (k) => {
+                 const v = st.map((r) => r.parts[k]).sort((a, b) => a - b);
+                 return v[Math.floor((v.length - 1) / 2)];
+               };
+               const top = STAGES.map(([, label], k) => [label, med(k)]).sort((a, b) => b[1] - a[1])[0];
+               return `${st.length} fixes · median ${top[0]} ${top[1].toFixed(0)} ms`;
+             })()}>
+        <div className="chart">
+          <div className="head">
+            <StageLegend />
+            <span className="spacer" />
+            {(() => {
+              const st = stageRows(records);
+              const r = hover != null ? st[hover] : st[st.length - 1];
+              if (!r) return null;
+              return (
+                <span className="read" title={[...STAGES.map(([, l]) => l), 'other']
+                  .map((l, k) => `${l} ${r.parts[k].toFixed(1)} ms`).join(' · ')}>
+                  {r.parts.map((v) => v.toFixed(0)).join(' + ')} = {r.total.toFixed(0)} ms
+                </span>
+              );
+            })()}
+          </div>
+          <div className="plot">
+            <StageChart records={records} budget={budget} domain={domain} hover={hover} onHover={setHover} />
+          </div>
+        </div>
+      </Panel>
+
+      {/* ── the board over time ────────────────────────────────────────── */}
+      {mode === 'live' && (
+        <Panel title="Pi health" meta={health.meta} right={health.right}
+               info={<>Sampled by the API every 2 s for the last hour, whether or not a layer is
+                 running. Temperature is banded at 70 &deg;C and at 80 &deg;C, where the Pi 5
+                 starts to throttle; a run taken after the throttle bit is set is not comparable
+                 with one taken on a cool board. Hover to read any moment.</>}>
+          {health.body}
+        </Panel>
+      )}
 
       {admin && <RecordTable records={records} />}
 
